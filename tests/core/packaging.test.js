@@ -20,6 +20,7 @@
 import { describe, it, expect } from 'vitest';
 import fs   from 'node:fs';
 import path from 'node:path';
+import * as hcl from '../../external/hcl.js';
 
 const root = process.cwd();
 const pkg  = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -74,6 +75,54 @@ describe('packaging — package.json entry points', () => {
     it('every declared entry point is produced by `make`', () => {
         const missing = declared.filter(target => !buildOutputs.has(target));
         expect(missing).toEqual([]);
+    });
+
+    it('ships the HCL engine as one standalone file, not a bundle', () => {
+        // HCL lives in external/hcl.js and is intentionally left out of both
+        // bundles: consumers opt in with `@agberohq/oja/hcl`.
+        expect(pkg.exports['./hcl']).toEqual({
+            import : './external/hcl.js',
+            default: './external/hcl.js',
+        });
+        expect(pkg.files).toContain('external/');
+
+        // Single-file contract: people vendor/copy this file on its own, so it
+        // must not grow sibling modules.
+        const externalFiles = fs.readdirSync(path.join(root, 'external')).filter(f => f.endsWith('.js'));
+        expect(externalFiles).toEqual(['hcl.js']);
+
+        const bundled = [...collectBuildTargets(pkg.exports)];
+        expect(bundled.some(t => /hcl/i.test(t))).toBe(false);
+    });
+
+    it('the HCL module is self-contained and CSP-safe', () => {
+        const src = fs.readFileSync(path.join(root, 'external', 'hcl.js'), 'utf8');
+
+        // No imports at all — a CDN import-map entry or a copied file works alone.
+        expect(src).not.toMatch(/^\s*import\s/m);
+        expect(src).not.toMatch(/\beval\s*\(|new\s+Function\s*\(/);
+
+        const { parseHCL, validateHCL, formatHCL, highlightHCL } = hcl;
+        expect(parseHCL('a = 1').success).toBe(true);
+        expect(validateHCL('a = 1')).toBeNull();
+        expect(formatHCL('a=1')).toContain('a = 1');
+        expect(highlightHCL('a = 1')).toContain('class="hcl-code"');
+    });
+
+    it('the migrated tokenizer and converter keep the editor contract', () => {
+        // Migrated from the Oja Studio bundle (_dev/oja-hcl-integration) into
+        // external/hcl.js so apps do not carry private copies.
+        expect(hcl.tokenizeHCL).toBe(hcl.tokenizeHcl);
+        expect(hcl.tokenizeHcl('a = "x${y}"').map(t => t.type))
+            .toEqual(['key', 'punct', 'str', 'tmpl', 'str']);
+        expect(hcl.sniffLanguage('resource "a" "b" {}')).toBe('hcl');
+
+        const conv = hcl.hclToJson('resource "a" "b" {\n  x = 1\n}');
+        expect(conv.ok).toBe(true);
+        expect(conv.value).toEqual({ resource: { a: { b: { x: 1 } } } });
+        expect(conv.positions.get('resource.a.b.x')).toEqual({ start: 25, end: 26 });
+        expect(hcl.jsonToHcl({ a: { b: 1 } })).toBe('a {\n  b = 1\n}\n');
+        expect(hcl.formatHclText('a {\nb = 1\n}')).toBe('a {\n  b = 1\n}\n');
     });
 
     it('the core barrel stays kernel-only (no ui/ or ext/ imports)', () => {

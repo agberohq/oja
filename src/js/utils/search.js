@@ -373,7 +373,7 @@ export class Search {
                 }
                 this._index.get(term).add(id);
                 // cache field for this id:term pair at index time
-                const cacheKey = `${id} ${term}`;
+                const cacheKey = `${id}\0${term}`;
                 if (!this._fieldCache.has(cacheKey)) this._fieldCache.set(cacheKey, field);
             }
         }
@@ -684,7 +684,7 @@ export class Search {
                         this._trie.insert(term, term);
                     }
                     this._index.get(term).add(id);
-                    const cacheKey = `${id} ${term}`;
+                    const cacheKey = `${id}\0${term}`;
                     if (!this._fieldCache.has(cacheKey)) this._fieldCache.set(cacheKey, field);
                 }
             }
@@ -702,7 +702,7 @@ export class Search {
         }
         // clear all cached field lookups for this document
         for (const key of this._fieldCache.keys()) {
-            if (key.startsWith(id + ' ')) this._fieldCache.delete(key);
+            if (key.startsWith(id + '\0')) this._fieldCache.delete(key);
         }
         this._docs.delete(id);
         return this;
@@ -712,7 +712,7 @@ export class Search {
     // Previously re-tokenized every field on every query match — O(docs*fields*terms).
     _fieldForTerm(doc, term, id) {
         if (id !== undefined) {
-            const cached = this._fieldCache.get(`${id} ${term}`);
+            const cached = this._fieldCache.get(`${id}\0${term}`);
             if (cached !== undefined) return cached;
         }
         // Fallback for callers without id (shouldn't happen in normal search flow)

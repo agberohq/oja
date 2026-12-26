@@ -1277,3 +1277,869 @@ export function injectHCSS() {
 if (typeof window !== 'undefined' && window.document) {
     injectHCSS();
 }
+
+/* ════════════════════════════════════════════════════════════════════════════
+   Editor integration — source-exact tokenizer, HCL ↔ JSON conversion,
+   conservative re-formatting and validation-error localisation.
+
+   Migrated from the Oja Studio HCL bundle (_dev/oja-hcl-integration). It lives
+   in this file on purpose: external/hcl.js must stay a single, dependency-free
+   module that can be copied, vendored or import-mapped on its own.
+
+   The tokenizer here coexists with the parser's private lexer by design: the
+   lexer carries line/column diagnostics for validation, while this one emits
+   exact source offsets and splits strings/heredocs at interpolations for
+   editors.
+
+   Additive only — every export above this banner is unchanged.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+function isDigit(c) {
+    return c >= '0' && c <= '9';
+}
+
+export const T = {
+    PUNCT : 'punct',
+    KEY   : 'key',
+    STR   : 'str',
+    NUM   : 'num',
+    BOOL  : 'bool',
+    NUL   : 'null',
+    ERR   : 'err',
+    /* HCL-only kinds */
+    CMT   : 'cmt',   // # … | // … | /* … */
+    ID    : 'id',    // identifiers / bare words (var, resource, create…)
+    TMPL  : 'tmpl',  // ${ … } / %{ … } template interpolations & directives
+};
+
+function hclIsIdentStart(c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_';
+}
+
+function hclIsIdentChar(c) {
+    return hclIsIdentStart(c) || (c >= '0' && c <= '9') || c === '-';
+}
+
+/** Split a raw string/heredoc range into STR + TMPL sub-tokens. */
+function hclStringTokens(tokens, text, start, end, unterminated, heredoc = false) {
+    const kind = unterminated ? T.ERR : T.STR;
+    let seg = start;
+    let i = start;
+    while (i < end) {
+        // escaped template openers first: $${ and %%{ render literally
+        if ((text[i] === '$' || text[i] === '%') &&
+            text[i + 1] === text[i] && text[i + 2] === '{') {
+            i += 3;
+            continue;
+        }
+        // interpolation opening — ${ or %{
+        if ((text[i] === '$' || text[i] === '%') && text[i + 1] === '{') {
+            if (i > seg) tokens.push(mk(kind, seg, i));
+            // find the matching close brace (braces nest, strings nest inside)
+            let depth = 1, j = i + 2, inStr = false, esc = false;
+            while (j < end && depth > 0) {
+                const ch = text[j];
+                if (inStr) {
+                    if (esc) esc = false;
+                    else if (ch === '\\') esc = true;
+                    else if (ch === '"') inStr = false;
+                } else if (ch === '"') inStr = true;
+                else if (ch === '{') depth++;
+                else if (ch === '}') depth--;
+                j++;
+            }
+            tokens.push(mk(T.TMPL, i, Math.min(j, end)));
+            i = seg = Math.min(j, end);
+            continue;
+        }
+        i++;
+    }
+    if (end > seg) tokens.push(mk(kind, seg, end));
+
+    function mk(type, s, e) {
+        const tok = { type, start: s, end: e };
+        if (heredoc) tok.heredoc = true;   // formatter + converter rely on this
+        return tok;
+    }
+}
+
+/**
+ * Tokenize an HCL document.
+ * @param {string} text
+ * @returns {Array<{type:string, start:number, end:number}>}
+ */
+export function tokenizeHcl(text) {
+    const tokens = [];
+    const n = text.length;
+    let i = 0;
+    let lastMeaningful = '';      // last non-space char seen
+    const braceStack = [];        // 'obj' for object constructors — ':' keys only there
+
+    while (i < n) {
+        const c = text[i];
+
+        if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { i++; continue; }
+
+        /* ── comments ─────────────────────────────────────────────────── */
+        if (c === '#' || (c === '/' && text[i + 1] === '/')) {
+            let j = text.indexOf('\n', i);
+            if (j === -1) j = n;
+            tokens.push({ type: T.CMT, start: i, end: j });
+            i = j;
+            continue;
+        }
+        if (c === '/' && text[i + 1] === '*') {
+            let j = text.indexOf('*/', i + 2);
+            j = j === -1 ? n : j + 2;
+            tokens.push({ type: T.CMT, start: i, end: j });
+            i = j;
+            continue;
+        }
+
+        /* ── quoted string (single line — strings never span lines) ───── */
+        if (c === '"') {
+            const start = i;
+            i++;
+            let closed = false;
+            while (i < n) {
+                const ch = text[i];
+                if (ch === '\\') { i += 2; continue; }
+                if (ch === '"') { i++; closed = true; break; }
+                if (ch === '\n') { break; }
+                i++;
+            }
+            const end = closed ? i : Math.min(i, n);
+            hclStringTokens(tokens, text, start, end, !closed);
+            if (closed) lastMeaningful = '"';
+            else i = end;
+            continue;
+        }
+
+        /* ── heredoc: <<DELIM / <<-DELIM … DELIM ──────────────────────── */
+        if (c === '<' && text[i + 1] === '<' &&
+            (hclIsIdentStart(text[i + 2]) || (text[i + 2] === '-' && hclIsIdentStart(text[i + 3])))) {
+            const start = i;
+            i += text[i + 2] === '-' ? 3 : 2;
+            let d = i;
+            while (d < n && (/[A-Za-z0-9_]/.test(text[d]))) d++;
+            const delim = text.slice(i, d);
+            // find the closing line: trimmed content equals the delimiter
+            let close = -1;
+            let lineStart = text.indexOf('\n', d);
+            while (lineStart !== -1 && lineStart < n) {
+                const nextNewline = text.indexOf('\n', lineStart + 1);
+                const lineEnd = nextNewline === -1 ? n : nextNewline;
+                if (text.slice(lineStart + 1, lineEnd).trim() === delim) { close = lineStart + 1; break; }
+                lineStart = nextNewline;
+            }
+            if (close !== -1) {
+                const closingEnd = Math.min(n, text.indexOf('\n', close) === -1 ? n : text.indexOf('\n', close) + 1);
+                hclStringTokens(tokens, text, start, closingEnd, false, true);
+                i = closingEnd;
+            } else {
+                hclStringTokens(tokens, text, start, n, true, true);
+                i = n;
+            }
+            lastMeaningful = 'heredoc';
+            continue;
+        }
+
+        /* ── number ───────────────────────────────────────────────────── */
+        if (isDigit(c)) {
+            const start = i;
+            while (i < n && isDigit(text[i])) i++;
+            if (text[i] === '.' && isDigit(text[i + 1])) {
+                i++;
+                while (i < n && isDigit(text[i])) i++;
+            }
+            if (text[i] === 'e' || text[i] === 'E') {
+                const save = i;
+                i++;
+                if (text[i] === '+' || text[i] === '-') i++;
+                if (isDigit(text[i])) { while (i < n && isDigit(text[i])) i++; }
+                else i = save;               // not an exponent after all
+            }
+            tokens.push({ type: T.NUM, start, end: i });
+            lastMeaningful = text.slice(start, i);
+            continue;
+        }
+
+        /* ── identifier / keyword / attribute key ─────────────────────── */
+        if (hclIsIdentStart(c)) {
+            const start = i;
+            while (i < n && hclIsIdentChar(text[i])) i++;
+            const raw = text.slice(start, i);
+
+            // attribute key lookahead: '=' on the same line (but not '==' or '=>')
+            let kind = T.ID;
+            let p = i;
+            while (p < n && (text[p] === ' ' || text[p] === '\t')) p++;
+            const nxt = text[p];
+            if (nxt === '=' && text[p + 1] !== '=' && text[p + 1] !== '>') kind = T.KEY;
+            else if (nxt === ':' && text[p + 1] !== ':'
+                     && braceStack[braceStack.length - 1] === 'obj'
+                     && (lastMeaningful === '{' || lastMeaningful === ',')) {
+                kind = T.KEY;                // object-constructor colon keys
+            }
+            if (raw === 'true' || raw === 'false') kind = T.BOOL;
+            else if (raw === 'null') kind = T.NUL;
+
+            tokens.push({ type: kind, start, end: i });
+            lastMeaningful = raw;
+            continue;
+        }
+
+        /* ── punctuation & operators ──────────────────────────────────── */
+        if (c === '{') {
+            tokens.push({ type: T.PUNCT, start: i, end: i + 1 });
+            braceStack.push('obj');
+            lastMeaningful = '{';
+            i++;
+            continue;
+        }
+        if (c === '}') {
+            tokens.push({ type: T.PUNCT, start: i, end: i + 1 });
+            braceStack.pop();
+            lastMeaningful = '}';
+            i++;
+            continue;
+        }
+        const three = text.slice(i, i + 3);
+        const two = text.slice(i, i + 2);
+        if (three === '...') {
+            tokens.push({ type: T.PUNCT, start: i, end: i + 3 });
+            lastMeaningful = '...'; i += 3; continue;
+        }
+        if (['==', '!=', '>=', '<=', '&&', '||', '=>'].includes(two)) {
+            tokens.push({ type: T.PUNCT, start: i, end: i + 2 });
+            lastMeaningful = two; i += 2; continue;
+        }
+        if ('{}[](),:=.+-*/%<>!?'.includes(c)) {
+            tokens.push({ type: T.PUNCT, start: i, end: i + 1 });
+            lastMeaningful = c;
+            i++;
+            continue;
+        }
+
+        tokens.push({ type: T.ERR, start: i, end: i + 1 });
+        lastMeaningful = c;
+        i++;
+    }
+    return tokens;
+}
+
+/**
+ * Guess the document language from its content.
+ * @returns {'json'|'hcl'|null}  null = no strong signal, keep current language
+ */
+export function sniffLanguage(text) {
+    if (!text || !text.trim()) return null;
+    let src = text.trimStart();
+    // skip leading comments (both JSONC and HCL styles)
+    let i = 0;
+    for (;;) {
+        if (src[i] === '#' || (src[i] === '/' && src[i + 1] === '/')) {
+            const j = src.indexOf('\n', i);
+            src = j === -1 ? '' : src.slice(j + 1);
+        } else if (src[i] === '/' && src[i + 1] === '*') {
+            const j = src.indexOf('*/', i + 2);
+            src = j === -1 ? '' : src.slice(j + 2);
+        } else break;
+        src = src.trimStart();
+        if (!src) return null;
+    }
+    const c = src[0];
+    if (hclIsIdentStart(c)) return 'hcl';
+    if ('{["'.includes(c) || c === '-' || isDigit(c)) return 'json';
+    if (c === 't' || c === 'f' || c === 'n') return 'json';
+    return null;
+}
+
+/** Alias matching the `*HCL` naming used elsewhere in this package. */
+export const tokenizeHCL = tokenizeHcl;
+
+/* ── helpers ──────────────────────────────────────────────────────────────── */
+
+const HCL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+const ESC_MAP = { '"': '\\"', '\\': '\\\\', '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+
+/** Escape a string for a double-quoted HCL literal (incl. template escapes). */
+export function escapeHclString(s) {
+    let out = '';
+    for (const ch of String(s)) {
+        if (ESC_MAP[ch]) { out += ESC_MAP[ch]; continue; }
+        const code = ch.codePointAt(0);
+        if (code < 0x20) { out += `\\u${code.toString(16).padStart(4, '0')}`; continue; }
+        out += ch;
+    }
+    // escape template openers so ${ and %{ stay literal.
+    // '$$' in a replacement string means one literal '$'; '%' is not special.
+    return out.replace(/\$\{/g, '$$${').replace(/%\{/g, '%%{');
+}
+
+const IDENT_KEY = (k) => HCL_IDENT_RE.test(k) && !/^-/.test(k);
+
+function decodeStringBody(body) {
+    // body = raw inner text of a quoted string (without the surrounding quotes)
+    let out = '';
+    let i = 0;
+    while (i < body.length) {
+        const ch = body[i];
+        if (ch === '\\' && i + 1 < body.length) {
+            const e = body[i + 1];
+            const MAP = { n: '\n', r: '\r', t: '\t', '"': '"', '\\': '\\', "'": "'", '`': '`' };
+            if (MAP[e]) { out += MAP[e]; i += 2; continue; }
+            if (e === 'u') {
+                const hex = body.slice(i + 2, i + 6);
+                if (/^[0-9a-fA-F]{4}$/.test(hex)) { out += String.fromCharCode(parseInt(hex, 16)); i += 6; continue; }
+            }
+            out += e; i += 2; continue;
+        }
+        out += ch;
+        i++;
+    }
+    // HCL template escapes: $${ renders as ${, %%{ renders as %{ — but only
+    // when not already part of an interpolation
+    return out.replace(/\$\$\{/g, '${').replace(/%%\{/g, '%{');
+}
+
+/** Unwrap a label token ("aws_instance" → aws_instance, bare ident stays). */
+function labelOfToken(text, tok) {
+    const raw = text.slice(tok.start, tok.end);
+    if (raw.startsWith('"')) return decodeStringBody(raw.slice(1, -1));
+    return raw;
+}
+
+/* ── HCL → value ──────────────────────────────────────────────────────────── */
+
+class HclCursor {
+    constructor(text, tokens) {
+        this.text = text;
+        this.tokens = tokens;
+        this.i = 0;
+        this.lastEnd = 0;            // end offset of the last consumed token
+        this.positions = new Map();  // path → {start, end}
+    }
+
+    peek(o = 0) { return this.tokens[this.i + o] || null; }
+
+    next() {
+        const t = this.tokens[this.i];
+        if (t) { this.i++; this.lastEnd = t.end; }
+        return t || null;
+    }
+
+    skipTrivia() {
+        while (this.i < this.tokens.length && this.tokens[this.i].type === T.CMT) this.i++;
+    }
+
+    is(ch) {
+        const t = this.peek();
+        return !!t && t.type === T.PUNCT && this.text[t.start] === ch;
+    }
+}
+
+/**
+ * Convert HCL source to a plain value + position map.
+ * @returns {{ok:true, value:any, positions:Map}|{ok:false, error:{offset,message}}}
+ */
+export function hclToJson(src) {
+    const tokens = tokenizeHcl(src);
+    const bad = tokens.find(t => t.type === T.ERR);
+    if (bad) {
+        const near = src.slice(bad.start, Math.min(src.length, bad.start + 24));
+        return { ok: false, error: { offset: bad.start, message: `Invalid HCL near ${JSON.stringify(near.slice(0, 20))}` } };
+    }
+
+    const cur = new HclCursor(src, tokens);
+    const pos = cur.positions;
+    pos.set('', { start: 0, end: src.length });
+
+    /* ── values ─────────────────────────────────────────────────────────── */
+
+    function parseValue(path) {
+        cur.skipTrivia();
+        const t = cur.peek();
+        if (!t) return null;
+
+        if (t.type === T.STR) {
+            const raw0 = src.slice(t.start, t.end);
+            cur.next();
+            if (raw0.startsWith('<<')) {
+                // heredocs are split into STR/TMPL chunks at interpolations —
+                // swallow every chunk of this heredoc before decoding
+                while (cur.peek() && cur.peek().heredoc) cur.next();
+                return decodeHeredoc(src.slice(t.start, cur.lastEnd));
+            }
+            return decodeStringBody(raw0.slice(1, -1));
+        }
+        if (t.type === T.TMPL) {
+            // template expression at value position: keep the raw text
+            const startTok = t;
+            cur.next();
+            while (cur.peek() && cur.peek().type === T.TMPL) cur.next();
+            return src.slice(startTok.start, cur.lastEnd).replace(/\s+/g, ' ');
+        }
+        if (t.type === T.NUM) { cur.next(); return Number(src.slice(t.start, t.end)); }
+        if (t.type === T.BOOL) { cur.next(); return src.slice(t.start, t.end) === 'true'; }
+        if (t.type === T.NUL) { cur.next(); return null; }
+        if (cur.is('[')) { cur.next(); return parseList(path); }
+        if (cur.is('{')) { cur.next(); return parseObject(path); }
+        return parseExpression();
+    }
+
+    function parseList(path) {
+        const arr = [];
+        const open = cur.lastEnd - 1;
+        while (cur.i < tokens.length) {
+            cur.skipTrivia();
+            if (cur.is(']')) { cur.next(); break; }
+            const before = cur.i;
+            arr.push(parseValue(`${path}[${arr.length}]`));
+            if (cur.i === before) cur.next();      // always advance
+            cur.skipTrivia();
+            if (cur.is(',')) { cur.next(); continue; }
+            if (cur.is(']')) { cur.next(); break; }
+            if (!cur.peek()) break;
+        }
+        pos.set(path, { start: open, end: cur.lastEnd });
+        return arr;
+    }
+
+    function parseObject(path) {
+        const obj = {};
+        const open = cur.lastEnd - 1;
+        while (cur.i < tokens.length) {
+            cur.skipTrivia();
+            if (cur.is('}')) { cur.next(); break; }
+
+            const t = cur.peek();
+            let key = null;
+            let keyTok = null;
+            if (t && (t.type === T.KEY || t.type === T.ID || t.type === T.BOOL || t.type === T.NUL)) {
+                keyTok = t;
+                key = src.slice(t.start, t.end);
+                cur.next();
+            } else if (t && t.type === T.STR && !src.slice(t.start, t.end).startsWith('<<')) {
+                keyTok = t;
+                key = decodeStringBody(src.slice(t.start, t.end).slice(1, -1));
+                cur.next();
+            } else { cur.next(); continue; }
+
+            cur.skipTrivia();
+            if (cur.is('=') || cur.is(':')) cur.next();
+
+            const childPath = path ? `${path}.${key}` : key;
+            if (keyTok) pos.set(childPath + '|k', { start: keyTok.start, end: keyTok.end });
+            const valueTok = cur.peek();
+            obj[key] = parseValue(childPath);
+            pos.set(childPath, { start: valueTok ? valueTok.start : keyTok.end, end: cur.lastEnd });
+
+            cur.skipTrivia();
+            if (cur.is(',')) cur.next();
+        }
+        pos.set(path, { start: open, end: cur.lastEnd });
+        return obj;
+    }
+
+    function parseExpression() {
+        // consume until a depth-0 boundary: ',' ']' '}' or the start of the
+        // next attribute/block — the raw source text becomes the value
+        const startTok = cur.peek();
+        let depth = 0;
+        while (cur.i < tokens.length) {
+            const t = cur.peek();
+            const ch = src[t.start];
+            if (depth === 0) {
+                if (t.type === T.PUNCT && (ch === ',' || ch === ']' || ch === '}')) break;
+                if (t.type === T.KEY) break;
+                if (t.type === T.ID && looksLikeAttrStart(cur.i)) break;
+            }
+            if (t.type === T.PUNCT && (ch === '[' || ch === '{' || ch === '(')) depth++;
+            if (t.type === T.PUNCT && (ch === ']' || ch === '}' || ch === ')')) {
+                if (depth === 0) break;
+                depth--;
+            }
+            cur.next();
+        }
+        return src.slice(startTok.start, cur.lastEnd).replace(/\s+/g, ' ').trim();
+    }
+
+    /** Does the ID token at index i start a new attribute/block? */
+    function looksLikeAttrStart(i) {
+        const t = tokens[i];
+        if (!t || t.type !== T.ID) return false;
+        let p = t.end;
+        while (p < src.length && (src[p] === ' ' || src[p] === '\t')) p++;
+        if (src[p] === '=' && src[p + 1] !== '=' && src[p + 1] !== '>') return true;
+        // ident followed by up to three labels then '{' → block header
+        let j = i + 1;
+        let labels = 0;
+        while (j < tokens.length) {
+            const ty = tokens[j].type;
+            if (ty === T.CMT) { j++; continue; }
+            if (ty === T.STR || ty === T.ID) { labels++; if (labels > 3) return false; j++; continue; }
+            break;
+        }
+        return j < tokens.length && tokens[j].type === T.PUNCT && src[tokens[j].start] === '{';
+    }
+
+    function decodeHeredoc(raw) {
+        const m = /^<<-?([A-Za-z0-9_]+)/.exec(raw);
+        if (!m) return raw;
+        const stripIndent = raw.startsWith('<<-');
+        let body = raw.slice(m[0].length).replace(/^\n/, '').replace(/\n$/, '');
+        const lines = body.split('\n');
+        if (lines.length && lines[lines.length - 1].trim() === m[1]) lines.pop();
+        body = lines.join('\n');
+        if (stripIndent) {
+            // HCL <<- : remove the smallest common indent of all lines
+            let min = Infinity;
+            for (const l of body.split('\n')) {
+                if (l.trim() === '') continue;
+                const ind = /^[ \t]*/.exec(l)[0].length;
+                if (ind < min) min = ind;
+            }
+            if (min > 0 && min !== Infinity) {
+                body = body.split('\n').map(l => l.slice(Math.min(min, /^[ \t]*/.exec(l)[0].length))).join('\n');
+            }
+        }
+        return body;
+    }
+
+    /* ── body: attributes + blocks ──────────────────────────────────────── */
+
+    function parseBody(into, prefix) {
+        while (cur.i < tokens.length) {
+            cur.skipTrivia();
+            const t = cur.peek();
+            if (!t || (t.type === T.PUNCT && src[t.start] === '}')) return;
+
+            const headIsName = t.type === T.KEY || t.type === T.ID || t.type === T.BOOL || t.type === T.NUL;
+            const headIsQuoted = t.type === T.STR && !src.slice(t.start, t.end).startsWith('<<');
+
+            if (!headIsName && !headIsQuoted) { cur.next(); continue; }
+            const headTok = cur.next();
+            const name = headIsQuoted
+                ? decodeStringBody(src.slice(headTok.start, headTok.end).slice(1, -1))
+                : src.slice(headTok.start, headTok.end);
+            cur.skipTrivia();
+
+            // attribute? (keys may be bare identifiers or quoted strings)
+            if (cur.is('=') || cur.is(':')) {
+                cur.next();
+                cur.skipTrivia();
+                const valueTok = cur.peek();
+                const childPath = prefix ? `${prefix}.${name}` : name;
+                pos.set(childPath + '|k', { start: headTok.start, end: headTok.end });
+                into[name] = parseValue(childPath);
+                pos.set(childPath, { start: valueTok ? valueTok.start : headTok.end, end: cur.lastEnd });
+                continue;
+            }
+
+            // a quoted head without '=' is not an attribute — skip it
+            if (headIsQuoted) continue;
+
+            // block: labels then '{'
+            const labels = [];
+            while (true) {
+                cur.skipTrivia();
+                const l = cur.peek();
+                if (l && (l.type === T.STR || l.type === T.ID)) { labels.push(labelOfToken(src, l)); cur.next(); continue; }
+                break;
+            }
+            if (!cur.is('{')) continue;       // malformed — the head was consumed, keep going
+            cur.next();                        // '{'
+
+            const typePath = prefix ? `${prefix}.${name}` : name;
+            const blockPath = labels.length ? `${typePath}.${labels.join('.')}` : typePath;
+            if (!pos.has(typePath)) pos.set(typePath, { start: headTok.start, end: src.length });
+            for (let k = 1; k <= labels.length; k++) {
+                const lp = `${typePath}.${labels.slice(0, k).join('.')}`;
+                if (!pos.has(lp)) pos.set(lp, { start: headTok.start, end: src.length });
+            }
+
+            const body = {};
+            parseBody(body, blockPath);
+
+            cur.skipTrivia();
+            if (cur.is('}')) cur.next();
+            const end = cur.lastEnd;
+            pos.set(typePath, { start: headTok.start, end });
+            for (let k = 1; k <= labels.length; k++) {
+                const lp = `${typePath}.${labels.slice(0, k).join('.')}`;
+                pos.set(lp, { start: headTok.start, end });
+            }
+
+            // attach: scaffolding node holds label chains + repeated bodies
+            let node = into;
+            if (!node[name] || typeof node[name] !== 'object' || Array.isArray(node[name])) node[name] = {};
+            node = node[name];
+            for (const lab of labels) {
+                if (!node[lab] || typeof node[lab] !== 'object' || Array.isArray(node[lab])) node[lab] = {};
+                node = node[lab];
+            }
+            if (!node.__bodies) node.__bodies = [];
+            node.__bodies.push(body);
+        }
+    }
+
+    const root = {};
+    parseBody(root, '');
+
+    /* ── collapse the __bodies scaffolding into plain JSON ──────────────── */
+
+    function assemble(v) {
+        if (Array.isArray(v)) return v.map(assemble);
+        if (!v || typeof v !== 'object') return v;
+
+        const bodies = Array.isArray(v.__bodies) ? v.__bodies.map(assemble) : null;
+        const attrs = {};
+        for (const k of Object.keys(v)) {
+            if (k === '__bodies') continue;
+            attrs[k] = assemble(v[k]);
+        }
+        if (!bodies || bodies.length === 0) {
+            return Object.keys(attrs).length ? attrs : {};
+        }
+        if (bodies.length === 1) {
+            return Object.keys(attrs).length ? { ...bodies[0], ...attrs } : bodies[0];
+        }
+        return bodies;
+    }
+
+    const value = assemble(root);
+    return { ok: true, value, positions: pos };
+}
+
+/* ── value → HCL ──────────────────────────────────────────────────────────── */
+
+function serializeScalar(v) {
+    if (v === null) return 'null';
+    if (typeof v === 'string') return `"${escapeHclString(v)}"`;
+    if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'null';
+    if (typeof v === 'boolean') return String(v);
+    return 'null';
+}
+
+/** Inline object constructor { k = v, … } — used inside lists. */
+function serializeInlineObject(obj, indent, depth) {
+    const keys = Object.keys(obj);
+    if (keys.length === 0) return '{}';
+    const pad = indent.repeat(depth + 1);
+    const parts = keys.map(k =>
+        `${pad}${IDENT_KEY(k) ? k : `"${escapeHclString(k)}"`} = ${serializeAttrValue(obj[k], indent, depth + 1)}`);
+    return `{\n${parts.join(',\n')}\n${indent.repeat(depth)}}`;
+}
+
+function serializeAttrValue(v, indent, depth) {
+    if (v === null || typeof v !== 'object') return serializeScalar(v);
+    if (Array.isArray(v)) {
+        if (v.length === 0) return '[]';
+        const pad = indent.repeat(depth + 1);
+        const items = v.map(x => `${pad}${serializeAttrValue(x, indent, depth + 1)}`);
+        return `[\n${items.join(',\n')}\n${indent.repeat(depth)}]`;
+    }
+    return serializeInlineObject(v, indent, depth);
+}
+
+const isBlockish = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0;
+
+/** Accept '  ' | '\t' | 2 (spaces) as the indent unit. */
+function unitOf(indent) {
+    if (typeof indent === 'number') return ' '.repeat(Math.max(1, Math.min(8, indent)));
+    return indent || '  ';
+}
+
+function emitBody(obj, out, indent, depth) {
+    const pad = indent.repeat(depth);
+    for (const k of Object.keys(obj)) {
+        const v = obj[k];
+        const keyTok = IDENT_KEY(k) ? k : `"${escapeHclString(k)}"`;
+        if (isBlockish(v)) {
+            out.push(`${pad}${keyTok} {`);
+            emitBody(v, out, indent, depth + 1);
+            out.push(`${pad}}`);
+            continue;
+        }
+        if (Array.isArray(v) && v.some(isBlockish)) {
+            // list of objects → one anonymous block per item
+            for (const item of v) {
+                if (isBlockish(item)) {
+                    out.push(`${pad}${keyTok} {`);
+                    emitBody(item, out, indent, depth + 1);
+                    out.push(`${pad}}`);
+                } else {
+                    out.push(`${pad}${keyTok} = ${serializeScalar(item)}`);
+                }
+            }
+            continue;
+        }
+        out.push(`${pad}${keyTok} = ${serializeAttrValue(v, indent, depth)}`);
+    }
+}
+
+/**
+ * Serialize a JSON value as an HCL document.
+ * Objects become blocks, lists of objects become repeated anonymous blocks,
+ * everything else becomes attributes.
+ * @param {any} value
+ * @param {string} indent  indent unit (spaces or a tab)
+ * @returns {string} HCL text
+ */
+export function jsonToHcl(value, indent = '  ') {
+    const unit = unitOf(indent);
+    if (value === null || typeof value !== 'object') return `${serializeScalar(value)}\n`;
+    if (Array.isArray(value)) {
+        return `items = ${serializeAttrValue(value, unit, 0)}\n`;
+    }
+    const out = [];
+    emitBody(value, out, unit, 0);
+    return `${out.join('\n')}\n`;
+}
+
+/* ── HCL re-formatting (safe, line-based) ─────────────────────────────────── */
+
+/**
+ * Re-indent HCL source. Conservative by design: physical lines are never
+ * re-flowed (expressions stay on their original line); only leading
+ * indentation is recomputed, using tokenizer tokens so brackets inside
+ * strings, comments and heredoc bodies are never counted.
+ * @param {string} src
+ * @param {string} indentUnit  default two spaces
+ * @returns {string|null} formatted text, or null when unsafe (invalid tokens)
+ */
+export function formatHclText(src, indentUnit = '  ') {
+    const unit = unitOf(indentUnit);
+    const tokens = tokenizeHcl(src);
+    if (tokens.some(t => t.type === T.ERR)) return null;
+
+    const lines = src.split('\n');
+    const out = [];
+    let depth = 0;
+    let ti = 0;
+    let lineStart = 0;
+
+    for (const line of lines) {
+        const lineEnd = lineStart + line.length;
+
+        // tokens that begin on this physical line
+        const lineTokens = [];
+        while (ti < tokens.length && tokens[ti].start < lineEnd) {
+            lineTokens.push(tokens[ti]);
+            ti++;
+        }
+
+        const trimmed = line.trim();
+
+        // continuation line (heredoc body or block-comment interior):
+        // every token on the line belongs to a heredoc, or a token that
+        // started on an earlier line still spans it
+        const prevTok = ti - lineTokens.length > 0 ? tokens[ti - lineTokens.length - 1] : null;
+        const isContinuation = (lineTokens.length > 0 && lineTokens.every(t => t.heredoc)) ||
+            (prevTok && prevTok.end > lineStart);
+        if (isContinuation) { out.push(line); lineStart = lineEnd + 1; continue; }
+
+        if (trimmed === '') { out.push(''); lineStart = lineEnd + 1; continue; }
+
+        let d = depth;
+        if (/^[)\]}]/.test(trimmed)) d = Math.max(0, d - 1);
+        out.push(unit.repeat(d) + trimmed);
+
+        // depth comes from punctuation tokens only — strings, comments and
+        // heredocs are opaque, so their brackets never affect indentation
+        let net = 0;
+        for (const t of lineTokens) {
+            if (t.type !== T.PUNCT) continue;
+            const c = src[t.start];
+            if (c === '{' || c === '[' || c === '(') net++;
+            else if (c === '}' || c === ']' || c === ')') net--;
+        }
+        depth = Math.max(0, depth + net);
+        lineStart = lineEnd + 1;
+    }
+
+    // drop trailing blank lines the split produced, then a single final newline
+    while (out.length && out[out.length - 1] === '') out.pop();
+    return `${out.join('\n')}\n`.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+}
+
+/* ── validation-error localisation ────────────────────────────────────────── */
+
+function lineStarts(text) {
+    const starts = [0];
+    for (let i = 0; i < text.length; i++) {
+        if (text.charCodeAt(i) === 10) starts.push(i + 1);
+    }
+    return starts;
+}
+
+const TOKEN_NAMES = {
+    LBRACE: '{', RBRACE: '}', LBRACKET: '[', RBRACKET: ']', LPAREN: '(', RPAREN: ')',
+    EQUALS: '=', COMMA: ',', COLON: ':', NEWLINE: 'newline', EOF: 'end of input',
+};
+
+/**
+ * Turn a `parseHCL()` error message into an exact source position.
+ *
+ * `parseHCL()` reports `… at line L:C`; editors need an offset. When the
+ * message has no usable column (older builds emitted `undefined` on unclosed
+ * braces) this falls back to the first invalid token, then to the innermost
+ * unclosed bracket.
+ *
+ * @param {string} text     the document that failed validation
+ * @param {string} rawMsg   `parseHCL(...).error`
+ * @returns {{message:string, reason:string, offset:number, line:number, col:number}}
+ */
+export function locateHclError(text, rawMsg) {
+    const m = /at line (\d+):(\d+|undefined|NaN)?/i.exec(rawMsg);
+    let line = 1, col = 1;
+    let fromMessage = false;
+    if (m && m[2] !== undefined && !isNaN(parseInt(m[2], 10))) {
+        line = parseInt(m[1], 10);
+        col = parseInt(m[2], 10);
+        fromMessage = true;
+    }
+
+    let offset = -1;
+    if (fromMessage) {
+        const starts = lineStarts(text);
+        const l = Math.min(line, starts.length);
+        offset = Math.min(text.length, starts[l - 1] + Math.max(0, col - 1));
+    } else {
+        // fallback 1 — first tokenizer-invalid token
+        const toks = tokenizeHcl(text);
+        const bad = toks.find(t => t.type === T.ERR);
+        if (bad) {
+            offset = bad.start;
+        } else {
+            // fallback 2 — first unclosed bracket
+            const stack = [];
+            for (const t of toks) {
+                if (t.type !== T.PUNCT) continue;
+                const c = text[t.start];
+                if ('{[('.includes(c)) stack.push({ c, start: t.start });
+                else if ('}])'.includes(c) && stack.length) stack.pop();
+            }
+            if (stack.length) offset = stack[stack.length - 1].start;
+        }
+        if (offset < 0) offset = 0;
+        let l = 1, last = -1;
+        for (let i = 0; i < offset && i < text.length; i++) {
+            if (text.charCodeAt(i) === 10) { l++; last = i; }
+        }
+        line = l;
+        col = offset - last;
+    }
+
+    // Humanise token-type names (`LBRACE` → `{`) and strip the position suffix.
+    let reason = String(rawMsg || 'Invalid HCL')
+        .replace(/\b(LBRACE|RBRACE|LBRACKET|RBRACKET|LPAREN|RPAREN|EQUALS|COMMA|COLON|NEWLINE|EOF)\b/g,
+            (n) => TOKEN_NAMES[n] || n)
+        .replace(/\s*,?\s*at line \d+:[\dundefinedNa]+\s*$/i, '')
+        .replace(/\s+found [A-Z_]+\s*$/, '')
+        .trim();
+
+    return { message: reason || 'Invalid HCL', offset, line, col, reason: reason || 'Invalid HCL' };
+}

@@ -34,6 +34,10 @@
             "import": "./build/oja.core.esm.js",
             "default": "./build/oja.core.esm.js"
         },
+        "./hcl": {
+            "import": "./external/hcl.js",
+            "default": "./external/hcl.js"
+        },
         "./css": "./build/oja.min.css",
         "./build/*": "./build/*",
         "./src/*": "./src/*",
@@ -43,6 +47,7 @@
     "files": [
         "src/",
         "build/",
+        "external/",
         "README.md",
         "LICENSE"
     ],

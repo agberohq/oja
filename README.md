@@ -81,6 +81,7 @@ The package ships both bundles, so you can pick your surface explicitly:
 ```js
 import { Router, Out } from '@agberohq/oja';        // full build (default)
 import { Router, Out } from '@agberohq/oja/core';   // kernel only, smallest
+import { parseHCL } from '@agberohq/oja/hcl';       // HCL2 module (not in either bundle)
 import '@agberohq/oja/css';                         // component styles
 ```
 
@@ -120,6 +121,57 @@ import { Router, Out, notify } from '../oja/src/oja.js';
 | `oja.min.css` | All UI component styles | Always include |
 
 ---
+
+## HCL module
+
+HCL2 (HashiCorp Configuration Language) support ships as a separate ES module in a **single file** — `external/hcl.js`. It has no imports and no dependencies, so it can be import-mapped from a CDN, copied into another project, or vendored as-is. It is deliberately not part of either bundle.
+
+```js
+import {
+    // engine
+    parseHCL,        // (src) → { success: true, data } | { success: false, error }
+    validateHCL,     // (src) → null | "… at line L:C"
+    formatHCL,       // (src) → reformatted source (2-space indent, normalised spacing)
+    highlightHCL,    // (src, { lineNumbers, startLine, wrapperClass }) → HTML
+    HCL_CSS,         // stylesheet string for the highlight classes
+    injectHCSS,      // inject HCL_CSS once (no-op when there is no document)
+
+    // source-exact tokenizer (editors)
+    T,               // token kinds: punct key str num bool null err cmt id tmpl
+    tokenizeHcl,     // (src) → [{ type, start, end, heredoc? }]
+    sniffLanguage,   // (text) → 'json' | 'hcl' | null
+
+    // HCL ↔ JSON
+    hclToJson,       // (src) → { ok, value, positions } | { ok: false, error }
+    jsonToHcl,       // (value, indent?) → HCL text
+    formatHclText,   // (src, indent?) → re-indented source | null (invalid input)
+    escapeHclString, // (s) → body of a double-quoted HCL literal
+    locateHclError,  // (src, parseHCL(src).error) → { message, reason, offset, line, col }
+} from '@agberohq/oja/hcl';
+```
+
+Via import map:
+
+```html
+<script type="importmap">
+{
+    "imports": {
+        "@agberohq/oja": "https://cdn.jsdelivr.net/npm/@agberohq/oja@latest/build/oja.full.esm.js",
+        "@agberohq/oja/hcl": "https://cdn.jsdelivr.net/npm/@agberohq/oja@latest/external/hcl.js"
+    }
+}
+</script>
+```
+
+The parser covers the structural language (attributes, blocks, bodies), the expression language (literals, operators, conditionals, function calls), and the template language (interpolations, directives, heredocs). `parseHCL()` returns `{ success: true, data }`; literal values decode, while expressions that need evaluation (`var.x`, `merge(…)`, conditionals) are kept as opaque `{ _expr: true }` markers — HCL is not statically evaluable. On failure the error string carries the offending `line:column`.
+
+`hclToJson()` is the richer, Terraform-flavoured converter: `resource "aws_instance" "web" { … }` becomes `{ resource: { aws_instance: { web: { … } } } }`, repeated blocks collapse into arrays, heredocs decode (including `<<-` dedent), and non-literal expressions keep their raw source text. It also returns a `positions` Map (`path` and `path|k` → `{ start, end }`) so a tree or path query can highlight the exact source span. `jsonToHcl()` goes the other way and produces output `parseHCL()` accepts.
+
+`formatHclText()` is the conservative formatter for editors: it recomputes leading indentation from token depth only, so expressions stay on their original lines and heredoc bodies are untouched. Use `formatHCL()` when you want a full normalisation, and `formatHclText()` when you must not reflow code (it returns `null` rather than format invalid input).
+
+`tokenizeHcl()` is the editor-grade tokenizer: every token carries exact offsets, strings and heredocs are split into `str` + `tmpl` chunks at `${…}` / `%{…}`, and heredoc chunks are flagged. That is what powers squiggles, bracket matching, search overlays and tree↔editor sync.
+
+`highlightHCL()` emits escaped HTML with `.hcl-id`, `.hcl-str`, `.hcl-num`, `.hcl-kw`, `.hcl-cmt`, `.hcl-op`, `.hcl-punc` and `.hcl-tmpl` spans. The module is CSP-safe: pure JavaScript, no `eval`, and the stylesheet is only injected when a `document` exists.
 
 ## Four ideas, one framework
 
@@ -647,6 +699,7 @@ engine.list('#notes', notes(), {
 | Multi-user presence + cursors | `Presence` | full |
 | Logging + debug | `logger`, `debug` | full |
 | Adapter bridge (D3, Chart.js, GSAP) | `adapter` | full |
+| HCL2 (parse, validate, format, highlight, convert, tokenize) | `@agberohq/oja/hcl` | single-file module |
 
 ---
 

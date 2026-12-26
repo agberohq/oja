@@ -1,4 +1,5 @@
 import { pushContainer, popContainer, _setReadyFn, clearExecSlot } from './_context.js';
+import { rewriteImports } from './_imports.js';
 
 /**
  * oja/_exec.js
@@ -86,88 +87,6 @@ const EXEC_TIMEOUT = 30_000; // 30s — catches while(true) and infinite await c
 // Monotonic counter prevents key collision even in the same millisecond
 let _scopeCounter = 0;
 
-//
-// Rewrites relative import specifiers to absolute URLs using the component's
-// base URL. Uses a character-by-character parser to correctly skip strings,
-// template literals, and comments — so imports inside strings or comments are
-// never accidentally rewritten.
-
-function _rewriteImports(source, base) {
-    let out = '';
-    let i   = 0;
-    const L = source.length;
-
-    while (i < L) {
-        const ch  = source[i];
-        const rem = source.slice(i);
-
-        // String literals — copy verbatim, do not inspect for imports
-        if (ch === '"' || ch === "'" || ch === '`') {
-            out += ch; i++;
-            while (i < L && source[i] !== ch) {
-                if (source[i] === '\\') { out += source[i++]; }
-                if (i < L) out += source[i++];
-            }
-            if (i < L) out += source[i++];
-            continue;
-        }
-
-        // Line comment — preserve text, skip import detection
-        if (rem.startsWith('//')) {
-            const nl = source.indexOf('\n', i);
-            if (nl === -1) { out += rem; break; }
-            out += source.slice(i, nl);
-            i = nl;
-            continue;
-        }
-
-        // Block comment — preserve text, skip import detection
-        if (rem.startsWith('/*')) {
-            const end = source.indexOf('*/', i);
-            if (end === -1) { out += rem; break; }
-            out += source.slice(i, end + 2);
-            i = end + 2;
-            continue;
-        }
-
-        // from './rel'
-        const fromM = rem.match(/^from\s+(['"])(\.\.?[^'"]+)\1/);
-        if (fromM) {
-            out += `from ${fromM[1]}${_abs(fromM[2], base)}${fromM[1]}`;
-            i += fromM[0].length;
-            continue;
-        }
-
-        // import('./rel') or await import('./rel')
-        const dynM = rem.match(/^(await\s+)?import\s*\(\s*(['"])(\.\.?[^'"]+)\2\s*\)/);
-        if (dynM) {
-            const awaitPrefix = dynM[1] || '';
-            const quote = dynM[2];
-            const path = dynM[3];
-            out += `${awaitPrefix}import(${quote}${_abs(path, base)}${quote})`;
-            i += dynM[0].length;
-            continue;
-        }
-
-        // import './rel'
-        const sideM = rem.match(/^import\s+(['"])(\.\.?[^'"]+)\1/);
-        if (sideM) {
-            out += `import ${sideM[1]}${_abs(sideM[2], base)}${sideM[1]}`;
-            i += sideM[0].length;
-            continue;
-        }
-
-        out += source[i++];
-    }
-
-    return out;
-}
-
-function _abs(spec, base) {
-    try   { return new URL(spec, base).href; }
-    catch { return spec; }
-}
-
 export function execScripts(container, sourceUrl, propsData = {}) {
     if (!container || !(container instanceof Element)) {
         return Promise.reject(
@@ -219,7 +138,7 @@ export function execScripts(container, sourceUrl, propsData = {}) {
                 `delete window[${JSON.stringify(scopeKey)}];`,
             ].join('\n');
 
-            const src     = `${preamble}\n${_rewriteImports(body, base)}`;
+            const src     = `${preamble}\n${rewriteImports(body, base)}`;
             const blob    = new Blob([src], { type: 'text/javascript' });
             const blobUrl = URL.createObjectURL(blob);
 
