@@ -1,15 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { collapse, accordion } from '../../src/js/ui/collapse.js';
 
+// Stub animate.collapse/expand since they rely on DOM transitions.
+// vi.mock is hoisted above the imports by Vitest, so it must live at the
+// module's top level rather than inside a hook.
+vi.mock('../../src/js/core/animate.js', () => ({
+    animate: {
+        collapse: vi.fn(() => Promise.resolve()),
+        expand:   vi.fn(() => Promise.resolve()),
+    },
+}));
+
 beforeEach(() => {
     document.body.innerHTML = '';
-    // Stub animate.collapse/expand since they rely on DOM transitions
-    vi.mock('../../src/js/core/animate.js', () => ({
-        animate: {
-            collapse: vi.fn(() => Promise.resolve()),
-            expand:   vi.fn(() => Promise.resolve()),
-        },
-    }));
 });
 
 
