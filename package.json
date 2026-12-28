@@ -66,9 +66,9 @@
         "vendor": "node scripts/vendor-oja.js"
     },
     "devDependencies": {
-        "@vitest/coverage-v8": "latest",
+        "@vitest/coverage-v8": "^5.1.2",
         "clean-css-cli": "latest",
-        "esbuild": "latest",
+        "esbuild": "^0.28.2",
         "google-closure-compiler": "^20260316.0.0",
         "jsdom": "latest",
         "vitest": "latest"
